@@ -7,6 +7,7 @@ from datetime import datetime, timedelta
 import pytest
 from freezegun.api import FrozenDateTimeFactory
 
+from homeassistant.components.recorder.history import get_significant_states
 from homeassistant.components.recorder.statistics import statistics_during_period
 from homeassistant.config_entries import ConfigEntryState
 from homeassistant.const import CONF_EMAIL, CONF_PASSWORD
@@ -139,7 +140,8 @@ async def test_setup_and_entities(
         registry.async_get_entity_id("binary_sensor", DOMAIN, f"station_{STATION_ID}_heating_on")
     )
     assert heating_on.state == "off"  # loop at 20.64 C, season not started
-    device = dr.async_get(hass).async_get_device({(DOMAIN, f"station_{STATION_ID}")})
+    device = dr.async_get(hass).async_get(registry.async_get(heating_on.entity_id).device_id)
+    assert device.identifiers == {(DOMAIN, f"station_{STATION_ID}")}
     assert device.name == "АС Ж.К. ТЕСТ Бл. 1 А"
 
     # Deactivated installation 999 gets no entities.
@@ -409,3 +411,24 @@ async def test_secondary_failure_keeps_last_values(hass: HomeAssistant, aioclien
     await hass.async_block_till_done()
     assert _state(hass, "sensor", "annual_correction_heating").state == "0.25"
     assert _state(hass, "sensor", "building_energy").state == "31.5"
+
+
+async def test_accident_lists_are_not_recorded(hass: HomeAssistant, aioclient_mock) -> None:
+    mock_api(aioclient_mock)
+    entry = _entry({CONF_ACCIDENT_KEYWORDS: "лозенец"})
+    entry.add_to_hass(hass)
+    start = dt_util.utcnow()
+    assert await hass.config_entries.async_setup(entry.entry_id)
+    await hass.async_block_till_done()
+    await async_wait_recording_done(hass)
+
+    for platform, key in (("sensor", "active_accidents"), ("binary_sensor", "outage")):
+        live = _state(hass, platform, key)
+        assert live.attributes["events"]
+        history = await hass.async_add_executor_job(
+            get_significant_states, hass, start, None, [live.entity_id]
+        )
+        recorded = history[live.entity_id][-1]
+        assert recorded.state == live.state
+        assert "friendly_name" in recorded.attributes
+        assert "events" not in recorded.attributes

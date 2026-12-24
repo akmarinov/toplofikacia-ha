@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Iterable, Mapping
 from dataclasses import asdict
 from decimal import Decimal
 from typing import Any
@@ -48,6 +49,15 @@ async def async_get_config_entry_diagnostics(
     data = entry.runtime_data.account.data
     # Installation numbers identify the customer, so key by position instead.
     alias = {number: f"installation_{i}" for i, number in enumerate(data.installations, 1)}
+
+    def by_installation(series: Mapping[int, Iterable[object]]) -> dict[str, Any]:
+        return {
+            alias.get(number, "other"): [
+                async_redact_data(_plain(row), TO_REDACT) for row in rows
+            ]
+            for number, rows in series.items()
+        }
+
     return {
         "entry": async_redact_data(dict(entry.data), TO_REDACT),
         "options": async_redact_data(dict(entry.options), TO_REDACT),
@@ -55,18 +65,10 @@ async def async_get_config_entry_diagnostics(
             async_redact_data(_plain(inst), TO_REDACT)
             for inst in data.installations.values()
         ],
-        "invoices": {
-            alias.get(number, "other"): [
-                async_redact_data(_plain(inv), TO_REDACT) for inv in rows
-            ]
-            for number, rows in data.invoices.items()
-        },
-        "consumption": {
-            alias.get(number, "other"): [
-                async_redact_data(_plain(row), TO_REDACT) for row in rows
-            ]
-            for number, rows in data.consumption.items()
-        },
+        "invoices": by_installation(data.invoices),
+        "consumption": by_installation(data.consumption),
+        "building_consumption": by_installation(data.building_consumption),
+        "annual_corrections": by_installation(data.annual_corrections),
         "accidents": len(entry.runtime_data.accidents.data or []),
         "stations": [
             async_redact_data(_plain(station), TO_REDACT)

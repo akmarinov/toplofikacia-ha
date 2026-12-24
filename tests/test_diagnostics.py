@@ -43,3 +43,5 @@ async def test_diagnostics_redacts(hass: HomeAssistant, aioclient_mock) -> None:
     ):
         assert secret not in dumped, secret
     assert len(diag["invoices"]["installation_1"]) == 2
+    assert [r["heating"] for r in diag["building_consumption"]["installation_1"]] == [9.5, 31.5]
+    assert len(diag["annual_corrections"]["installation_1"]) == 3

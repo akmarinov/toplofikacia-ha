@@ -1,1 +1,6 @@
-pytest-homeassistant-custom-component==0.13.316
+# Each release of the test package pins one Home Assistant version, and the Python
+# version picks which: 3.13 gets HA 2026.2.3 and 3.14 gets HA 2026.10.4.
+pytest-homeassistant-custom-component==0.13.316; python_version < "3.14"
+pytest-homeassistant-custom-component==0.13.375; python_version >= "3.14"
+# Not pinned by the test package; use the version in HA's package_constraints.txt.
+habluetooth==7.1.2; python_version >= "3.14"

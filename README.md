@@ -46,7 +46,7 @@ For the account:
 
 | Entity | Notes |
 | --- | --- |
-| Active accidents and repairs | Count of active events, with details in the attributes. You can filter it by keywords. |
+| Active accidents and repairs | Count of active events, with details in the attributes (not kept in history, as the list is long). You can filter it by keywords. |
 | Outage in my area (binary) | Added only when you set keywords. On when an active event matches them. |
 
 ### Long-term statistics / Energy dashboard
@@ -125,6 +125,9 @@ python3.13 -m venv .venv
 .venv/bin/python -m pytest
 ```
 
+Python 3.13 tests against an older Home Assistant and Python 3.14 against a current one
+(see `requirements_test.txt`). CI runs both.
+
 ## API reference (what the integration uses)
 
 Base URL `https://api.toplo.bg/`. JSON uses camelCase, and lists arrive wrapped as
@@ -136,7 +139,7 @@ Base URL `https://api.toplo.bg/`. JSON uses camelCase, and lists arrive wrapped 
 | `POST api/auth/login` `{email, password}` | Returns `{token, refreshToken, isSuccess, errors}`. The JWT's `nameidentifier` claim is the user id. |
 | `POST api/auth/refreshToken` `{userId, refreshToken}` | Same response shape |
 | `GET api/installations/getbyuserid?userId=` | Installations (`id` GUID, `number`, `name`, `address`, `isDeactivated`, …) |
-| `GET api/invoices/getAll?installationIds=1,2&invoicePeriodFilter=EighteenMonths` | `{responseCode, item: [...]}` with `documentNumber`, `documentDate`, `dueDate`, `total`, `paid`, `due`, `currency` |
+| `GET api/invoices/getAll?installationIds=1,2&invoicePeriodFilter=18` (months: 6, 18 or 36) | `{responseCode, item: [...]}` with `documentNumber`, `documentDate`, `dueDate`, `total`, `paid`, `due`, `currency` |
 | `GET api/energyConsumption/get?installationId=<guid>&fromDate=…Z&toDate=…Z` | Monthly `heatingEnergy` and `hotWaterEnergy` (MWh), plus `isRealConsumption` |
 | `GET api/Stations/GetStationStandartView` | Live substation readings: `outsideTemperature`, `heatingMeasuredTemperature`, `domesticHotWaterMeasuredTemperature` and their set points, `heatmeterTEmitting`/`TReturning`, `heatmeterDebit`, `heatmeterPower`, `heatmeterEnergy`, `measuredDate` |
 | `GET api/energyConsumptionStation/get?installationId=<guid>&fromDate=…Z&toDate=…Z` | Same shape as `energyConsumption`, for the whole building |

@@ -72,6 +72,8 @@ class ToploAccountEntity(CoordinatorEntity[ToploAccidentsCoordinator]):
     """An account-wide entity (network accidents and repairs)."""
 
     _attr_has_entity_name = True
+    # City-wide lists of addresses: too big to store with every state change.
+    _unrecorded_attributes = frozenset({"events"})
 
     def __init__(self, coordinator: ToploAccidentsCoordinator, key: str) -> None:
         super().__init__(coordinator)
