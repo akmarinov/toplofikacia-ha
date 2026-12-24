@@ -6,10 +6,13 @@ import shutil
 from datetime import timedelta
 from pathlib import Path
 
-from homeassistant.core import HomeAssistant
+import pytest
+from freezegun.api import FrozenDateTimeFactory
+from homeassistant.const import EVENT_CALL_SERVICE
+from homeassistant.core import Event, HomeAssistant, callback
+from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers import device_registry as dr
 from homeassistant.setup import async_setup_component
-from homeassistant.util import dt as dt_util
 from pytest_homeassistant_custom_component.common import (
     MockConfigEntry,
     async_fire_time_changed,
@@ -37,16 +40,23 @@ def _phone(hass: HomeAssistant) -> str:
     return device.id
 
 
-async def test_pause_and_resume_thermostats(hass: HomeAssistant) -> None:
-    hass.states.async_set(HEATING_ON, "on")
-    for entity in THERMOSTATS:
-        hass.states.async_set(entity, "heat", {"temperature": 21})
-    created = async_mock_service(hass, "scene", "create")
-    restored = async_mock_service(hass, "scene", "turn_on")
+async def _setup_pause(hass: HomeAssistant) -> dict[str, list]:
+    """Set up the pause blueprint with real scenes and fake thermostats."""
+    assert await async_setup_component(hass, "homeassistant", {})
+    assert await async_setup_component(hass, "scene", {})
     modes = async_mock_service(hass, "climate", "set_hvac_mode")
+    temperatures = async_mock_service(hass, "climate", "set_temperature")
     notified = async_mock_service(hass, "notify", "mobile_app_test_iphone")
-    phone = _phone(hass)
 
+    @callback
+    def apply_mode(event: Event) -> None:
+        data = event.data["service_data"]
+        if event.data["service"] == "set_hvac_mode":
+            entities = data["entity_id"]
+            for entity in [entities] if isinstance(entities, str) else entities:
+                hass.states.async_set(entity, data["hvac_mode"], {"temperature": 21})
+
+    hass.bus.async_listen(EVENT_CALL_SERVICE, apply_mode)
     assert await async_setup_component(
         hass,
         "automation",
@@ -58,7 +68,7 @@ async def test_pause_and_resume_thermostats(hass: HomeAssistant) -> None:
                     "input": {
                         "heating_on": HEATING_ON,
                         "thermostats": THERMOSTATS,
-                        "notify_devices": [phone],
+                        "notify_devices": [_phone(hass)],
                     },
                 },
             }
@@ -66,60 +76,130 @@ async def test_pause_and_resume_thermostats(hass: HomeAssistant) -> None:
     )
     await hass.async_block_till_done()
     assert [hass.states.get(e).state for e in hass.states.async_entity_ids("automation")] == ["on"]
+    return {"modes": modes, "temperatures": temperatures, "notified": notified}
 
-    # A single off reading isn't enough.
-    hass.states.async_set(HEATING_ON, "off")
-    await hass.async_block_till_done()
-    async_fire_time_changed(hass, dt_util.utcnow() + timedelta(minutes=60))
-    await hass.async_block_till_done()
-    assert not modes
 
-    async_fire_time_changed(hass, dt_util.utcnow() + timedelta(minutes=121))
-    await hass.async_block_till_done()
-    assert created[0].data["snapshot_entities"] == THERMOSTATS
-    assert modes[0].data == {"entity_id": THERMOSTATS, "hvac_mode": "off"}
-    assert "paused" in notified[0].data["message"]
+async def _heating(hass: HomeAssistant, *states: str) -> None:
+    for state in states:
+        hass.states.async_set(HEATING_ON, state)
+        await hass.async_block_till_done()
 
-    # The snapshot scene exists, so resuming restores it.
-    automation = hass.states.async_entity_ids("automation")[0].split(".")[1]
-    scene = f"scene.toplofikacia_{automation}_before_pause"
-    assert created[0].data["scene_id"] == scene.split(".")[1]
-    hass.states.async_set(scene, "2026-11-27T00:00:00+00:00")
+
+async def _wait(hass: HomeAssistant, freezer: FrozenDateTimeFactory, minutes: int) -> None:
+    freezer.tick(timedelta(minutes=minutes))
+    async_fire_time_changed(hass)
+    await hass.async_block_till_done()
+
+
+def _thermostats(hass: HomeAssistant) -> list[str]:
+    return [hass.states.get(entity).state for entity in THERMOSTATS]
+
+
+@pytest.fixture
+def thermostats(hass: HomeAssistant) -> None:
+    """One heating thermostat and one in auto, with district heating on."""
     hass.states.async_set(HEATING_ON, "on")
-    await hass.async_block_till_done()
-    assert restored[0].data["entity_id"] == [scene]
-    assert len(modes) == 1
-    assert "back on" in notified[1].data["message"]
+    for entity, mode in zip(THERMOSTATS, ("heat", "auto"), strict=True):
+        hass.states.async_set(entity, mode, {"temperature": 21})
 
 
-async def test_resume_without_snapshot_leaves_off(hass: HomeAssistant) -> None:
-    hass.states.async_set(HEATING_ON, "off")
-    modes = async_mock_service(hass, "climate", "set_hvac_mode")
-    restored = async_mock_service(hass, "scene", "turn_on")
-    notified = async_mock_service(hass, "notify", "mobile_app_test_iphone")
-    phone = _phone(hass)
-    assert await async_setup_component(
-        hass,
-        "automation",
-        {
-            "automation": {
-                "use_blueprint": {
-                    "path": _install(hass, "pause_thermostats.yaml"),
-                    "input": {
-                        "heating_on": HEATING_ON,
-                        "thermostats": THERMOSTATS,
-                        "notify_devices": [phone],
-                    },
-                },
-            }
-        },
+async def test_pause_and_resume_thermostats(
+    hass: HomeAssistant, freezer: FrozenDateTimeFactory, thermostats: None
+) -> None:
+    calls = await _setup_pause(hass)
+
+    # Two full cycles: the snapshot of the first must not leak into the second.
+    for cycle in (1, 2):
+        # A single off reading isn't enough.
+        await _heating(hass, "off")
+        await _wait(hass, freezer, 60)
+        assert _thermostats(hass) == ["heat", "auto"]
+
+        await _wait(hass, freezer, 61)
+        assert _thermostats(hass) == ["off", "off"]
+        assert "paused" in calls["notified"][-1].data["message"]
+
+        await _heating(hass, "on")
+        assert _thermostats(hass) == ["heat", "auto"]
+        assert calls["temperatures"][-1].data["temperature"] == 21
+        assert "on again" in calls["notified"][-1].data["message"]
+        assert len(calls["notified"]) == 2 * cycle
+        assert not hass.states.async_entity_ids("scene")
+
+
+async def test_failed_poll_does_not_cancel_pause(
+    hass: HomeAssistant, freezer: FrozenDateTimeFactory, thermostats: None
+) -> None:
+    await _setup_pause(hass)
+    await _heating(hass, "off")
+    await _wait(hass, freezer, 60)
+    await _heating(hass, "unavailable", "off")
+    await _wait(hass, freezer, 121)
+    assert _thermostats(hass) == ["off", "off"]
+
+
+async def test_failed_polls_while_paused_keep_snapshot(
+    hass: HomeAssistant, freezer: FrozenDateTimeFactory, thermostats: None
+) -> None:
+    calls = await _setup_pause(hass)
+    await _heating(hass, "off")
+    await _wait(hass, freezer, 121)
+    await _heating(hass, "unavailable", "off")
+    await _wait(hass, freezer, 121)
+    # Someone turns one on by hand: it's theirs now, so it isn't paused again.
+    hass.states.async_set(THERMOSTATS[0], "heat", {"temperature": 25})
+    await _heating(hass, "unavailable", "off")
+    await _wait(hass, freezer, 121)
+    assert _thermostats(hass) == ["heat", "off"]
+    assert len(calls["notified"]) == 1
+
+    # Heat returns behind another failed poll.
+    await _heating(hass, "unavailable", "on")
+    assert _thermostats(hass) == ["heat", "auto"]
+    assert len(calls["notified"]) == 2
+
+
+async def test_failed_restore_drops_snapshot(
+    hass: HomeAssistant, freezer: FrozenDateTimeFactory, thermostats: None
+) -> None:
+    calls = await _setup_pause(hass)
+    await _heating(hass, "off")
+    await _wait(hass, freezer, 121)
+    async_mock_service(
+        hass, "climate", "set_temperature", raise_exception=HomeAssistantError("no response")
     )
-    await hass.async_block_till_done()
-    hass.states.async_set(HEATING_ON, "on")
-    await hass.async_block_till_done()
-    assert not modes
-    assert not restored
-    assert "left off" in notified[0].data["message"]
+    await _heating(hass, "on")
+    assert not hass.states.async_entity_ids("scene")
+    assert len(calls["notified"]) == 2
+
+
+async def test_failed_poll_while_heating_does_nothing(
+    hass: HomeAssistant, thermostats: None
+) -> None:
+    calls = await _setup_pause(hass)
+    await _heating(hass, "unavailable", "on")
+    assert not any(calls.values())
+
+
+async def test_resume_without_snapshot_leaves_off(
+    hass: HomeAssistant, freezer: FrozenDateTimeFactory
+) -> None:
+    """After a restart the thermostats are off and the snapshot is gone."""
+    hass.states.async_set(HEATING_ON, "off")
+    for entity in THERMOSTATS:
+        hass.states.async_set(entity, "off", {"temperature": 21})
+    calls = await _setup_pause(hass)
+
+    # Must not snapshot "off" and later claim to have restored it.
+    await _heating(hass, "unavailable", "off")
+    await _wait(hass, freezer, 121)
+    assert not hass.states.async_entity_ids("scene")
+    assert not calls["notified"]
+
+    await _heating(hass, "on")
+    assert not calls["modes"]
+    assert _thermostats(hass) == ["off", "off"]
+    assert "no saved thermostat" in calls["notified"][0].data["message"]
 
 
 async def test_temperature_alert(hass: HomeAssistant) -> None:

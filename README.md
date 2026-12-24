@@ -20,13 +20,14 @@ For each active installation (абонатен номер) linked to your accoun
 | Latest invoice | Total of the most recent document, with number, dates, interest and paid amount in the attributes |
 | Heating energy (last month) | MWh, latest month with data. `is_real_reading` is false for estimated months. |
 | Hot water energy (last month) | MWh |
-| Overdue payment (binary) | On when an unpaid document is past its due date |
+| Overdue payment (binary) | On from the day after an unpaid document's due date |
 | Building energy (last month) | MWh used by the whole building (condominium) in the latest month with data, from the station's heat meter |
 | Annual correction heating / hot water | MWh difference between final and invoiced energy for the latest annual correction (годишно изравняване). Positive means more energy than you were billed for (you owe), negative means a refund. Invoiced, final and per-price-period figures are in the attributes. |
 
 For each substation (абонатна станция) serving your installations, live readings from the
 Monitoring page. Stations report about once an hour, so the integration polls shortly after
-the next reading is due and retries every 10 minutes if it's late:
+the next reading is due and retries every 10 minutes if it's late. If a station stops
+reporting for 3 hours, its readings become unavailable instead of showing old values:
 
 | Entity | Notes |
 | --- | --- |

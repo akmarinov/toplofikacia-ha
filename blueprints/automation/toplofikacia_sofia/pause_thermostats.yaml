@@ -53,21 +53,38 @@ variables:
   notify_devices: !input notify_devices
   # One snapshot per automation, so several instances don't overwrite each other.
   snapshot: "scene.toplofikacia_{{ this.entity_id.split('.')[1] }}_before_pause"
-  restorable: "{{ states(snapshot) not in ['unknown', 'unavailable'] }}"
+  # The snapshot exists only while we have the thermostats paused. Check that it
+  # exists, not its state: a scene that was never activated reads "unknown".
+  has_snapshot: "{{ states[snapshot] is not none }}"
+  previous: "{{ trigger.from_state.state if trigger.from_state else 'unknown' }}"
+  any_running: >-
+    {{ thermostats | reject('is_state', ['off', 'unavailable', 'unknown']) | list | count > 0 }}
 
+# No "from" here: a failed poll makes the sensor unavailable for a while, and the
+# change we care about may happen on the other side of that gap.
 triggers:
   - trigger: state
     entity_id: !input heating_on
-    from: "on"
     to: "off"
     for:
       minutes: !input off_delay
     id: "off"
   - trigger: state
     entity_id: !input heating_on
-    from: "off"
     to: "on"
     id: "on"
+
+conditions:
+  # Off: skip if there's nothing to pause, or if we already paused them (a new
+  # snapshot would overwrite the settings to restore).
+  # On: skip if the sensor only came back from being unavailable.
+  - condition: template
+    value_template: >-
+      {% if trigger.id == 'off' %}
+        {{ any_running and (previous == 'on' or not has_snapshot) }}
+      {% else %}
+        {{ has_snapshot or previous == 'off' }}
+      {% endif %}
 
 actions:
   - choose:
@@ -89,9 +106,15 @@ actions:
             id: "on"
           # Without a snapshot we don't know how they were set, so leave them off.
           - condition: template
-            value_template: "{{ restorable }}"
+            value_template: "{{ has_snapshot }}"
         sequence:
+          # Even if a thermostat fails to respond, drop the snapshot: a leftover one
+          # would be restored again after a later failed poll.
           - action: scene.turn_on
+            continue_on_error: true
+            target:
+              entity_id: "{{ snapshot }}"
+          - action: scene.delete
             target:
               entity_id: "{{ snapshot }}"
   - repeat:
@@ -104,9 +127,9 @@ actions:
             message: >-
               {% if trigger.id == 'off' %}
                 District heating is off, so the thermostats are paused.
-              {% elif restorable %}
+              {% elif has_snapshot %}
                 District heating is back on, so the thermostats are on again.
               {% else %}
-                District heating is back on, but the thermostats' previous settings
-                were lost, so they were left off.
+                District heating is back on, but there are no saved thermostat
+                settings to restore, so they were left as they are.
               {% endif %}

@@ -37,8 +37,9 @@ async def async_setup_entry(hass: HomeAssistant, entry: ToploConfigEntry) -> boo
     accidents = ToploAccidentsCoordinator(hass, entry, client)
     stations = ToploStationsCoordinator(hass, entry, client)
     await account.async_config_entry_first_refresh()
-    await accidents.async_config_entry_first_refresh()
-    # Live readings are optional: a failure here must not block billing data.
+    # Accidents and live readings are optional: a failure here must not block
+    # billing data. Both keep polling and recover on their own.
+    await accidents.async_refresh()
     await stations.async_refresh()
 
     entry.runtime_data = ToploRuntimeData(client, account, accidents, stations)

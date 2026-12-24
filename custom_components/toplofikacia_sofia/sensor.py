@@ -28,7 +28,12 @@ from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
 from .api import ANNUAL_CORRECTION_OK, Accident, AnnualCorrection, Consumption, Invoice, Station
 from .const import CONF_ACCIDENT_KEYWORDS
 from .coordinator import ToploConfigEntry
-from .entity import ToploAccountEntity, ToploInstallationEntity, ToploStationEntity
+from .entity import (
+    ToploAccountEntity,
+    ToploInstallationEntity,
+    ToploStationEntity,
+    add_station_entities,
+)
 
 PARALLEL_UPDATES = 0
 # Bulgaria has billed in euro since 2026-01-01.
@@ -226,8 +231,10 @@ INSTALLATION_SENSORS: tuple[InstallationSensorDescription, ...] = (
 @dataclass(frozen=True, kw_only=True)
 class StationSensorDescription(SensorEntityDescription):
     value_fn: Callable[[Station], Any]
-    # Only create the entity if the station reported a value at setup.
+    # Only create the entity once the station reports a value.
     optional: bool = False
+    # False for values that stay valid when the station stops reporting.
+    is_reading: bool = True
 
 
 def _temperature(key: str, fn: Callable[[Station], float | None], **kwargs: Any) -> StationSensorDescription:
@@ -299,12 +306,14 @@ STATION_SENSORS: tuple[StationSensorDescription, ...] = (
         key="unread_alarms",
         entity_category=EntityCategory.DIAGNOSTIC,
         value_fn=lambda s: s.unread_alarms,
+        is_reading=False,
     ),
     StationSensorDescription(
         key="last_measurement",
         device_class=SensorDeviceClass.TIMESTAMP,
         entity_category=EntityCategory.DIAGNOSTIC,
         value_fn=lambda s: s.measured,
+        is_reading=False,
     ),
 )
 
@@ -320,18 +329,21 @@ async def async_setup_entry(
         for number in runtime.account.data.installations
         for desc in INSTALLATION_SENSORS
     ]
-    for station_id, station in (runtime.stations.data or {}).items():
-        entities.extend(
-            ToploStationSensor(runtime.stations, station_id, desc)
-            for desc in STATION_SENSORS
-            if not desc.optional or desc.value_fn(station) is not None
-        )
     entities.append(
         ToploAccidentsSensor(
             runtime.accidents, keywords_from(entry.options.get(CONF_ACCIDENT_KEYWORDS))
         )
     )
     async_add_entities(entities)
+    add_station_entities(
+        entry,
+        async_add_entities,
+        lambda station_id, station: [
+            ToploStationSensor(runtime.stations, station_id, desc)
+            for desc in STATION_SENSORS
+            if not desc.optional or desc.value_fn(station) is not None
+        ],
+    )
 
 
 class ToploInstallationSensor(ToploInstallationEntity, SensorEntity):
@@ -369,6 +381,7 @@ class ToploStationSensor(ToploStationEntity, SensorEntity):
     def __init__(self, coordinator, station_id: str, description: StationSensorDescription) -> None:
         super().__init__(coordinator, station_id, description.key)
         self.entity_description = description
+        self._is_reading = description.is_reading
 
     @property
     def native_value(self) -> Any:

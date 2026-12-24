@@ -5,6 +5,7 @@ from __future__ import annotations
 from datetime import datetime, timedelta
 
 import pytest
+from freezegun.api import FrozenDateTimeFactory
 
 from homeassistant.components.recorder.statistics import statistics_during_period
 from homeassistant.config_entries import ConfigEntryState
@@ -12,7 +13,7 @@ from homeassistant.const import CONF_EMAIL, CONF_PASSWORD
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers import device_registry as dr, entity_registry as er
 from homeassistant.util import dt as dt_util
-from pytest_homeassistant_custom_component.common import MockConfigEntry
+from pytest_homeassistant_custom_component.common import MockConfigEntry, async_fire_time_changed
 from pytest_homeassistant_custom_component.components.recorder.common import (
     async_wait_recording_done,
 )
@@ -21,7 +22,17 @@ from custom_components.toplofikacia_sofia.api import API_URL
 from custom_components.toplofikacia_sofia.const import CONF_ACCIDENT_KEYWORDS, DOMAIN
 from custom_components.toplofikacia_sofia.coordinator import next_station_poll
 
-from .conftest import AUTH_FAIL, INSTALLATION_NUMBER, STATION_ID, USER_ID, mock_api
+from .conftest import (
+    ACCIDENTS,
+    AUTH_FAIL,
+    INSTALLATION_NUMBER,
+    STATION_ID,
+    STATIONS,
+    USER_ID,
+    mock_api,
+)
+
+STATIONS_PATH = "api/Stations/GetStationStandartView"
 
 
 def _entry(options: dict | None = None) -> MockConfigEntry:
@@ -40,6 +51,19 @@ def _state(hass: HomeAssistant, platform: str, key: str):
     entity_id = registry.async_get_entity_id(platform, DOMAIN, unique_id)
     assert entity_id, f"missing {platform} {key}"
     return hass.states.get(entity_id)
+
+
+def _station_state(hass: HomeAssistant, platform: str, key: str):
+    entity_id = er.async_get(hass).async_get_entity_id(
+        platform, DOMAIN, f"station_{STATION_ID}_{key}"
+    )
+    return entity_id and hass.states.get(entity_id)
+
+
+def _replace_mock(aioclient_mock, path: str, **response) -> None:
+    """Swap an endpoint's response (the first registered match wins)."""
+    aioclient_mock._mocks = [m for m in aioclient_mock._mocks if path not in str(m.url)]
+    aioclient_mock.get(f"{API_URL}{path}", **response)
 
 
 @pytest.mark.freeze_time("2026-11-25T10:00:00+02:00")
@@ -275,3 +299,113 @@ async def test_secondary_endpoint_failure_keeps_billing(hass: HomeAssistant, aio
     assert entry.state is ConfigEntryState.LOADED
     assert float(_state(hass, "sensor", "balance_due").state) == 55.75
     assert _state(hass, "sensor", "annual_correction_heating").state == "unknown"
+
+
+@pytest.mark.freeze_time("2026-11-25T10:00:00+02:00")
+async def test_stations_recover_after_failed_setup(
+    hass: HomeAssistant, aioclient_mock, freezer: FrozenDateTimeFactory
+) -> None:
+    mock_api(aioclient_mock)
+    _replace_mock(aioclient_mock, STATIONS_PATH, status=500)
+    entry = _entry()
+    entry.add_to_hass(hass)
+    assert await hass.config_entries.async_setup(entry.entry_id)
+    await hass.async_block_till_done()
+    assert _station_state(hass, "binary_sensor", "heating_on") is None
+
+    async def next_poll() -> None:
+        freezer.tick(timedelta(minutes=66))
+        async_fire_time_changed(hass)
+        await hass.async_block_till_done(wait_background_tasks=True)
+
+    _replace_mock(aioclient_mock, STATIONS_PATH, json=STATIONS)
+    await next_poll()
+    assert _station_state(hass, "binary_sensor", "heating_on").state == "off"
+    assert _station_state(hass, "sensor", "heating_temperature").state == "20.64"
+    assert _station_state(hass, "sensor", "supply_pressure") is None
+
+    # An optional value that shows up later gets its entity then.
+    [station] = STATIONS["$values"]
+    _replace_mock(
+        aioclient_mock, STATIONS_PATH, json={"$values": [{**station, "pressureEmitting": 5.5}]}
+    )
+    await next_poll()
+    assert _station_state(hass, "sensor", "supply_pressure").state == "5.5"
+
+
+# The fixture's reading is from 09:21:46.
+@pytest.mark.freeze_time("2026-11-25T12:20:00+02:00")
+async def test_old_station_readings_become_unavailable(
+    hass: HomeAssistant, aioclient_mock, freezer: FrozenDateTimeFactory
+) -> None:
+    mock_api(aioclient_mock)
+    entry = _entry()
+    entry.add_to_hass(hass)
+    assert await hass.config_entries.async_setup(entry.entry_id)
+    await hass.async_block_till_done()
+    assert _station_state(hass, "sensor", "heating_temperature").state == "20.64"
+    assert _station_state(hass, "binary_sensor", "heating_on").state == "off"
+
+    freezer.tick(timedelta(minutes=11))
+    async_fire_time_changed(hass)
+    await hass.async_block_till_done(wait_background_tasks=True)
+    assert _station_state(hass, "sensor", "heating_temperature").state == "unavailable"
+    assert _station_state(hass, "binary_sensor", "heating_on").state == "unavailable"
+    # These still say something useful.
+    assert _station_state(hass, "sensor", "last_measurement").state == "2026-11-25T07:21:46+00:00"
+    assert _station_state(hass, "sensor", "unread_alarms").state == "53"
+
+
+@pytest.mark.parametrize(
+    ("now", "expected"),
+    [
+        ("2026-11-30T23:30:00+02:00", "off"),  # the due date itself
+        ("2026-12-01T00:30:00+02:00", "on"),
+    ],
+)
+async def test_overdue_starts_after_due_date(
+    hass: HomeAssistant, aioclient_mock, freezer: FrozenDateTimeFactory, now: str, expected: str
+) -> None:
+    freezer.move_to(now)
+    await hass.config.async_set_time_zone("Europe/Sofia")
+    mock_api(aioclient_mock)
+    entry = _entry()
+    entry.add_to_hass(hass)
+    assert await hass.config_entries.async_setup(entry.entry_id)
+    await hass.async_block_till_done()
+    assert _state(hass, "binary_sensor", "overdue").state == expected
+
+
+@pytest.mark.freeze_time("2026-11-25T10:00:00+02:00")
+async def test_accidents_failure_does_not_block_setup(
+    hass: HomeAssistant, aioclient_mock, freezer: FrozenDateTimeFactory
+) -> None:
+    mock_api(aioclient_mock)
+    _replace_mock(aioclient_mock, "api/accidents/get", status=500)
+    entry = _entry()
+    entry.add_to_hass(hass)
+    assert await hass.config_entries.async_setup(entry.entry_id)
+    await hass.async_block_till_done()
+    assert float(_state(hass, "sensor", "balance_due").state) == 55.75
+    assert _state(hass, "sensor", "active_accidents").state == "unavailable"
+
+    _replace_mock(aioclient_mock, "api/accidents/get", json=ACCIDENTS)
+    freezer.tick(timedelta(minutes=31))
+    async_fire_time_changed(hass)
+    await hass.async_block_till_done(wait_background_tasks=True)
+    assert _state(hass, "sensor", "active_accidents").state == "1"
+
+
+async def test_secondary_failure_keeps_last_values(hass: HomeAssistant, aioclient_mock) -> None:
+    mock_api(aioclient_mock)
+    entry = _entry()
+    entry.add_to_hass(hass)
+    assert await hass.config_entries.async_setup(entry.entry_id)
+    await hass.async_block_till_done()
+
+    _replace_mock(aioclient_mock, "api/annualAligning/get", status=500)
+    _replace_mock(aioclient_mock, "api/energyConsumptionStation/get", status=500)
+    await entry.runtime_data.account.async_refresh()
+    await hass.async_block_till_done()
+    assert _state(hass, "sensor", "annual_correction_heating").state == "0.25"
+    assert _state(hass, "sensor", "building_energy").state == "31.5"

@@ -451,7 +451,9 @@ class ToploClient:
                 allow_error_status=True,
             )
             self._store_auth_result(result, "Token refresh failed")
-        except ToploAuthError as err:
+        except ToploError as err:
+            # Whatever went wrong, a fresh login is the way out; if the API is
+            # down, that fails too and reports it.
             _LOGGER.debug("Refresh failed, will log in again: %s", err)
             return False
         return True

@@ -18,3 +18,5 @@ ACCIDENTS_SCAN_INTERVAL: Final = timedelta(minutes=30)
 STATIONS_READING_PERIOD: Final = timedelta(hours=1)
 STATIONS_READING_GRACE: Final = timedelta(minutes=5)
 STATIONS_RETRY_INTERVAL: Final = timedelta(minutes=10)
+# Readings older than this no longer describe the station's current state.
+STATIONS_STALE_AFTER: Final = timedelta(hours=3)

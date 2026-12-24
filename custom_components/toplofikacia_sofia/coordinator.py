@@ -121,6 +121,7 @@ class ToploAccountCoordinator(DataUpdateCoordinator[AccountData]):
             raise UpdateFailed(str(err)) from err
 
         data = AccountData()
+        last = self.data or AccountData()
         for inst, rows in zip(installations, consumption, strict=True):
             data.installations[inst.number] = inst
             data.consumption[inst.number] = rows
@@ -128,10 +129,12 @@ class ToploAccountCoordinator(DataUpdateCoordinator[AccountData]):
             data.building_consumption[inst.number] = await self._optional(
                 self.client.get_station_consumption(inst.id, start, end),
                 "building consumption",
+                last.building_consumption.get(inst.number, []),
             )
             data.annual_corrections[inst.number] = await self._optional(
                 self.client.get_annual_corrections(inst.id, range(today.year - 3, today.year + 1)),
                 "annual correction",
+                last.annual_corrections.get(inst.number, []),
             )
         for invoice in invoices:
             data.invoices.setdefault(invoice.installation, []).append(invoice)
@@ -144,15 +147,20 @@ class ToploAccountCoordinator(DataUpdateCoordinator[AccountData]):
             _LOGGER.exception("Failed to import consumption statistics")
         return data
 
-    async def _optional(self, call: Coroutine[Any, Any, list[_T]], what: str) -> list[_T]:
-        """Run a secondary fetch whose failure shouldn't fail the whole update."""
+    async def _optional(
+        self, call: Coroutine[Any, Any, list[_T]], what: str, last: list[_T]
+    ) -> list[_T]:
+        """Run a secondary fetch whose failure shouldn't fail the whole update.
+
+        Returns the last known rows if it fails.
+        """
         try:
             return await call
         except ToploAuthError as err:
             raise ConfigEntryAuthFailed(str(err)) from err
         except ToploError as err:
             _LOGGER.warning("Could not fetch %s: %s", what, err)
-            return []
+            return last
 
     async def _async_import_statistics(self, data: AccountData) -> None:
         """Write monthly consumption as external long-term statistics.

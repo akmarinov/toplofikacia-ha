@@ -15,7 +15,12 @@ from homeassistant.util import dt as dt_util
 
 from .const import CONF_ACCIDENT_KEYWORDS, DOMAIN
 from .coordinator import ToploConfigEntry
-from .entity import ToploAccountEntity, ToploInstallationEntity, ToploStationEntity
+from .entity import (
+    ToploAccountEntity,
+    ToploInstallationEntity,
+    ToploStationEntity,
+    add_station_entities,
+)
 from .sensor import accident_attrs, keywords_from, unpaid
 
 PARALLEL_UPDATES = 0
@@ -35,10 +40,6 @@ async def async_setup_entry(
         ToploOverdueSensor(runtime.account, number)
         for number in runtime.account.data.installations
     ]
-    entities.extend(
-        ToploHeatingOnSensor(runtime.stations, station_id)
-        for station_id in (runtime.stations.data or {})
-    )
     keywords = keywords_from(entry.options.get(CONF_ACCIDENT_KEYWORDS))
     if keywords:
         entities.append(ToploOutageSensor(runtime.accidents, keywords))
@@ -50,6 +51,11 @@ async def async_setup_entry(
         ):
             registry.async_remove(entity_id)
     async_add_entities(entities)
+    add_station_entities(
+        entry,
+        async_add_entities,
+        lambda station_id, _: [ToploHeatingOnSensor(runtime.stations, station_id)],
+    )
 
 
 class ToploOverdueSensor(ToploInstallationEntity, BinarySensorEntity):
@@ -61,9 +67,12 @@ class ToploOverdueSensor(ToploInstallationEntity, BinarySensorEntity):
         super().__init__(coordinator, number, "overdue")
 
     def _overdue(self):
-        now = dt_util.utcnow()
+        # Paying on the due date itself is still on time.
+        today = dt_util.now().date()
         return [
-            inv for inv in unpaid(self.invoices) if inv.due_date and inv.due_date < now
+            inv
+            for inv in unpaid(self.invoices)
+            if inv.due_date and inv.due_date.date() < today
         ]
 
     @property

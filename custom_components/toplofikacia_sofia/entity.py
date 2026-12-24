@@ -2,14 +2,20 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable, Iterable
+
+from homeassistant.core import callback
 from homeassistant.helpers.device_registry import DeviceEntryType, DeviceInfo
+from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
+from homeassistant.util import dt as dt_util
 
 from .api import AnnualCorrection, Consumption, Installation, Invoice, Station
-from .const import DOMAIN, MANUFACTURER, PORTAL_URL
+from .const import DOMAIN, MANUFACTURER, PORTAL_URL, STATIONS_STALE_AFTER
 from .coordinator import (
     ToploAccidentsCoordinator,
     ToploAccountCoordinator,
+    ToploConfigEntry,
     ToploStationsCoordinator,
 )
 
@@ -86,6 +92,8 @@ class ToploStationEntity(CoordinatorEntity[ToploStationsCoordinator]):
     """An entity tied to one substation's live readings."""
 
     _attr_has_entity_name = True
+    # Whether the value is a measurement, which stops being true as it ages.
+    _is_reading = True
 
     def __init__(
         self, coordinator: ToploStationsCoordinator, station_id: str, key: str
@@ -107,8 +115,44 @@ class ToploStationEntity(CoordinatorEntity[ToploStationsCoordinator]):
 
     @property
     def available(self) -> bool:
-        return super().available and self._station_id in self.coordinator.data
+        if not super().available or self._station_id not in self.coordinator.data:
+            return False
+        measured = self.station.measured
+        return (
+            not self._is_reading
+            or measured is None
+            or dt_util.utcnow() - measured <= STATIONS_STALE_AFTER
+        )
 
     @property
     def station(self) -> Station:
         return self.coordinator.data[self._station_id]
+
+
+def add_station_entities(
+    entry: ToploConfigEntry,
+    async_add_entities: AddConfigEntryEntitiesCallback,
+    create: Callable[[str, Station], Iterable[ToploStationEntity]],
+) -> None:
+    """Add station entities now and whenever a later poll reports new ones.
+
+    The first poll may fail, so the stations can't be assumed known at setup.
+    Listening also keeps the coordinator polling while there are no entities.
+    """
+    coordinator = entry.runtime_data.stations
+    known: set[str | None] = set()
+
+    @callback
+    def add_new() -> None:
+        new = [
+            entity
+            for station_id, station in (coordinator.data or {}).items()
+            for entity in create(station_id, station)
+            if entity.unique_id not in known
+        ]
+        if new:
+            known.update(entity.unique_id for entity in new)
+            async_add_entities(new)
+
+    add_new()
+    entry.async_on_unload(coordinator.async_add_listener(add_new))

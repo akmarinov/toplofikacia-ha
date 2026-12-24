@@ -123,6 +123,22 @@ async def test_failed_refresh_falls_back_to_login(hass: HomeAssistant, aioclient
     assert paths.count(f"{API_URL}api/auth/login") == 2
 
 
+@pytest.mark.parametrize(
+    ("status", "body"), [(400, {"title": "Bad Request", "status": 400}), (500, {})]
+)
+async def test_unexpected_refresh_failure_falls_back_to_login(
+    hass: HomeAssistant, aioclient_mock, status: int, body: dict
+) -> None:
+    aioclient_mock.post(f"{API_URL}api/auth/login", json=auth_ok(make_jwt(exp_offset=-10)))
+    aioclient_mock.post(f"{API_URL}api/auth/refreshToken", json=body, status=status)
+    aioclient_mock.get(f"{API_URL}api/accidents/get", json={"$id": "1", "$values": []})
+    client = ToploClient(async_get_clientsession(hass), "a@b.c", "pw")
+    await client.login()
+    assert await client.get_accidents() == []
+    paths = [str(u) for _, u, _, _ in aioclient_mock.mock_calls]
+    assert paths.count(f"{API_URL}api/auth/login") == 2
+
+
 async def test_sap_error(hass: HomeAssistant, aioclient_mock) -> None:
     mock_api(aioclient_mock)
     aioclient_mock.clear_requests()
